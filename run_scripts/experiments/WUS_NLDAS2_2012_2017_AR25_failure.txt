@@ -1,0 +1,91 @@
+WUS_NLDAS2_2012_2017_AR25: run failure analysis
+================================================
+Written 2026-11-20. Case run with run_scripts/experiments/WUS_NLDAS2_fsca.sh
+(WY 2012-2017), as a clone of the WUS_NLDAS2_2012_2017_SL12_legacy build.
+E3SM: /global/u1/c/chriscox/E3SM, branch fsca, commit 541d09ebfa.
+
+Summary
+-------
+AR25 crashed because ELM's soil energy balance check failed on a single
+glacier column. The other schemes passed the same date, so the cause is in how
+AR25 behaves there, not in the forcing or the setup. The exact mechanism is NOT
+confirmed; the "Likely cause" section below is a hypothesis.
+
+What the log shows
+------------------
+Case dir: /global/cfs/cdirs/m4986/data/chris_data/ELM/output/WUS_NLDAS2_2012_2017_AR25
+Log:      run/e3sm.log.61657937.261120-071452  (job 61657937), MPI rank 266
+
+    WARNING: BalanceCheck: soil balance error (W/m2)
+    nstep         = 5070
+    errsoi_col    = 5.6969784069729643
+    gridcell longitude = 236.0625   latitude = 47.8125
+    column type = 3   landunit type = 3
+    ENDRUN:ERROR in BalanceCheckMod.F90 at line 766
+
+- When: 2012-01-14 15:00, about 3.5 months into the first job of the chain
+  (nstep 5070 at 30-minute steps). lnd.log stops at the same timestep.
+- Which check: BalanceCheckMod.F90:753-766 adds up the energy entering the
+  snow and soil layers and compares it with the change in their heat content
+  (errsoi, computed in SoilFluxesMod.F90 ~lines 368-400). ELM warns above
+  1e-5 W/m2 and stops above 1e-4 W/m2. Here it was 5.7 W/m2, with no
+  warnings before it.
+- Where: landunit type 3 = istice, i.e. glacier (landunit_varcon.F90:23).
+  The cell at 123.94 W, 47.81 N is in the Olympic Mountains, near Mt Olympus.
+- Other schemes at the time of writing:
+    SL12, SL12_legacy: finished (case.run success), no BalanceCheck messages.
+    NY07, GFDL: still running, past 2012-08-25, no BalanceCheck messages.
+- The daily h0 file has only its header (the abort came before data was
+  written), so there are no field values to look at. History output is a
+  gridcell average anyway, so it couldn't isolate the glacier column.
+
+Likely cause (hypothesis, not proven)
+-------------------------------------
+The fSCA code runs on glacier columns, but ELM's energy code treats glacier
+columns as fully snow-covered whatever the fSCA is:
+
+- Energy code: CanopyHydrologyMod.F90 sets frac_sno_eff = 1 for every
+  landunit that isn't soil or crop. This is upstream master code, not
+  something the fsca branch added.
+- Other code still uses frac_sno itself:
+    SoilTemperatureMod.F90:1071  snow heat capacity  cv = mass/frac_sno
+    SoilTemperatureMod.F90:1201, 1283  snow_depth = h2osno/(rho_avg*frac_sno)
+    CanopyHydrologyMod.F90:613-636 (fsca branch)  tile depth
+      snow_depth = column-mean depth / frac_sno, and every snow layer's dz is
+      rescaled by snow_area_old/snow_area_new.
+
+When frac_sno is close to 1 the two treatments agree, and that is the usual
+case on glaciers. AR25 is different (SnowCoverFractionMod.F90,
+fsca_NY07_update with dx present). At this cell size (dx = sqrt(area),
+about 11 km):
+    AR25 depth scale SC = 0.0062*sinh(0.0555*dx) + 0.0555  ~ 0.06 m
+    AR25 exponent    m  = 0.9713 + tanh(0.7436*dx)         ~ 1.97
+    NY07 (E3SM):     SC = 2.5*zlnd = 0.025 m,  m = 1
+    fSCA = tanh( depth / (SC * (rho_bulk/100)**m) )
+For dense snow the AR25 scale is roughly 10x NY07's (about 0.9 m against
+0.1 m at 400 kg/m3; up to ~3.6 m at the 800 kg/m3 cap), so a deep glacier
+snowpack can get an fSCA well below 1. That puts the glacier column in a state
+upstream ELM rarely produces: full snow cover as far as the energy code is
+concerned (frac_sno_eff = 1), but a small frac_sno that sets the snow's heat
+capacity and layer thickness. A mismatch like that could leave the
+5.7 W/m2 gap.
+
+Not yet checked: the actual frac_sno, h2osno, snow_depth and snl values on
+that column before the crash.
+
+Suggested next steps
+--------------------
+1. Confirm the mechanism: run a short AR25 test over Oct 2011 to Jan 2012
+   with a debug write of frac_sno, h2osno, snow_depth and snl for that column
+   (global column index 305297, gridcell 18877). A single-point run at that
+   cell would be much cheaper than the full WUS grid.
+2. Fix it in code, if confirmed: keep glacier columns out of the fSCA schemes
+   (frac_sno = 1 and no tile rescaling when the landunit isn't soil or crop),
+   which matches frac_sno_eff = 1.
+3. Rerun: a code fix means a new build. WUS_NLDAS2_fsca.sh requires every
+   scheme in an experiment to share one build (it stops on a commit mismatch
+   unless -k is passed), so for a fair comparison rebuild and rerun all
+   schemes, not just AR25. AR25 failed in its first job, so there is no
+   restart to continue from; it has to start from the beginning anyway.
+
+No code has been changed.
