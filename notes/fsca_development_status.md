@@ -6,7 +6,8 @@ Status of the snow cover fraction (fSCA) work in ELM. Code is on the E3SM fork, 
 
 Related notes: [elm_code_architecture.md](elm_code_architecture.md) (where fSCA sits in
 the time step, what snow depth means), [test_workflow.md](test_workflow.md) (unit tests,
-regression runs, sweeps).
+regression runs, sweeps), [fsca_algorithm_diagram.md](fsca_algorithm_diagram.md)
+(Mermaid flow diagrams of the time step, CanopyHydrology and the scheme dispatch).
 
 ## Goal
 
@@ -20,15 +21,19 @@ maintain, while keeping the legacy behavior available for comparison:
 - legacy E3SM behavior (`SL12_legacy`) stays bit-for-bit reproducible, so new schemes
   can be compared with it.
 
-## Current status (2026-11-25)
+## Current status (2026-12-08)
+
+**Simplified baseline.** The column-mean depth design (convert depth, rescale layers) was
+removed on 2026-12-03 because its implications were hard to follow. The aim was a version
+where every part of the algorithm is understood. It is a starting point for further
+changes, not the final design. Known consequences are under [Open issues](#open-issues).
 
 | Item | State |
 |---|---|
-| Latest commit | `7a91a96a74` "Update cz26 fortran to match drop_low_bins approach" (rows below about builds and regressions were written for `2f00a8dd4a` and the column-mean change, now `7141602472`) |
-| Uncommitted | SL12 and CZ26 deplete before accumulating on snowfall steps (2026-11-25, see [fSCA timing](#fsca-timing-within-the-elm-time-step-2026-11-25)) |
+| Latest commit | `c27cf6efbf` "Use snow_depth(c) for all parameterizations, no rescaling layers" |
 | Unit tests (laptop) | 22/22 pass |
-| Builds on Perlmutter | `2f00a8dd4a` yes; uncommitted change **not yet checked** |
-| Regression runs (tier 2) | `2f00a8dd4a` `SL12_legacy` = `edcbdcd34c` (identical history). Uncommitted change **pending** |
+| Builds on Perlmutter | `2f00a8dd4a` yes; `c27cf6efbf` no build recorded |
+| Regression runs (tier 2) | `2f00a8dd4a` `SL12_legacy` = `edcbdcd34c` (identical history); `c27cf6efbf` no run recorded |
 | Season runs / sweeps (tier 3) | not started for the new SL12 |
 
 ## Commit history
@@ -38,8 +43,13 @@ maintain, while keeping the legacy behavior available for comparison:
 | `edcbdcd34c` | 2026-09-30 | NY07 subroutine. Last commit with fSCA inline in CanopyHydrology and integer `snow_fsca_param` (`0` SL12, `1` NY07, `2` Helbig21) |
 | `fe85f116b9` | 2026-10-30 | All schemes moved into `SnowCoverFractionMod`; string `snow_fsca_param`; `SL12_legacy` added; separate `swe_max_eff` state for SL12/CZ26 |
 | `2f00a8dd4a` | 2026-11-06 | Simplified interface (below). Schemes no longer change snow depth; SL12 follows one curve per step; legacy sequence moved into CanopyHydrology |
+| `7141602472` | 2026-11-06 | Column-mean snow depth design (removed in `c27cf6efbf`) |
+| `4fe1d5a69d` | 2026-11-25 | SL12 and CZ26 deplete before accumulating, inside the dispatcher |
+| `322398bbac` | 2026-12-03 | `UpdateSnowDepthNewSnow` removed, legacy depth update inline in CanopyHydrology |
+| `60166d7054` | 2026-12-03 | Deplete and accumulate are two calls from CanopyHydrology |
+| `c27cf6efbf` | 2026-12-03 | Schemes use `snow_depth(c)`; no column-mean conversion, no layer rescaling |
 
-## Architecture (as of `2f00a8dd4a`)
+## Architecture (as of `c27cf6efbf`)
 
 Per column, per time step, in `CanopyHydrology` (`CanopyHydrologyMod.F90`), before new
 snow is added to `h2osno`:
@@ -49,36 +59,27 @@ if snow_fsca_param == SL12_legacy:
     if melt last step:  fsca_SL12_update(newsnow = 0)       ! depletion
     if new snow:        fsca_SL12_update(newsnow)           ! accumulation
     (state: int_snow, exponent: col_pp%n_melt)
-    UpdateSnowDepthNewSnow(...)                             ! new snow piled on frac_sno
+    snow_depth += newsnow/(bifall*frac_sno)                 ! new snow piled on frac_sno
 else:
-    area_old   = frac_sno (subgrid snow cover) or 1
-    depth_mean = snow_depth*area_old + newsnow/bifall       ! column mean, uniform new snow
-    UpdateSnowCoverFraction(swe, newsnow, depth_mean, frac_sno,
-                            sigma_elev, swe_max_eff)        ! dispatches on fsca_method
-        SL12, CZ26: if swe > 0 and newsnow > 0:
-                        update(newsnow = 0)                 ! deplete to current SWE
-                    update(newsnow)                         ! accumulate (or deplete if no snow)
-    area_new   = frac_sno (subgrid snow cover) or 1
-    snow_depth = depth_mean/area_new                        ! back to depth over snow area
-    snow layers: dz *= area_old/area_new, z and zi recomputed
+    UpdateSnowCoverFraction(newsnow = 0, snow_depth)        ! 1. depletion
+    snow_depth += newsnow/bifall                            ! not divided by frac_sno
+    if new snow:
+        UpdateSnowCoverFraction(newsnow, snow_depth)        ! 2. accumulation
 h2osno += newsnow; int_snow += newsnow
 ```
 
 **Snow depth convention.** ELM (with `subgridflag = 1`) stores `snow_depth` and the layer
 `dz` as depth over the snow-covered area (the snow "tile"); mass (`h2osno`,
-`h2osoi_ice`) is per column area. The new bookkeeping keeps that storage convention for
-the rest of ELM, but the fSCA schemes and the new-snow update work in column-mean depth:
-new snow adds exactly `newsnow/bifall` to the column mean, and when fSCA changes the
-existing pack keeps its column-mean depth (it thickens or thins). Legacy instead piles new
-snow onto the snow-covered area and leaves old snow at the same depth when fSCA changes,
-which adds more column-mean depth than the snow that fell.
+`h2osoi_ice`) is per column area. The new path doesn't convert between the two: schemes
+get `snow_depth` as stored, new snow adds `newsnow/bifall` to it, and existing layers keep
+their `dz` when fSCA changes. Legacy adds `newsnow/(bifall*frac_sno)` instead.
 
 Design rules:
-- **Schemes update fSCA and their own state only.** Snow depth (column mean) is an
+- **Schemes update fSCA and their own state only.** Snow depth is an
   input; CanopyHydrology updates the stored depth. `bifall`, `subgrid`, `snowmelt` and
   `int_snow` are not part of the scheme interface.
 - **Deplete, then accumulate (SL12, CZ26).** On a step with new snow on an existing
-  pack, the dispatcher first depletes to the current SWE, then accumulates. Without
+  pack, CanopyHydrology first depletes to the current SWE, then accumulates. Without
   snowfall, only depletion runs. This replaces the earlier "one curve per step" rule
   (2026-11-25); the reasons are in
   [fSCA timing](#fsca-timing-within-the-elm-time-step-2026-11-25). Unlike
@@ -91,8 +92,8 @@ Design rules:
 |---|---|---|---|---|
 | `SL12` (default) | `fsca_SL12_update(swe, newsnow, n_melt, frac_sno, swe_max_eff)` | `n_melt = 200/max(10, sigma_elev)`, set in the dispatcher | `swe_max_eff` | **Results differ from legacy** (see below) |
 | `SL12_legacy` | same routine, called twice from CanopyHydrology | `col_pp%n_melt`, `snowmelt` | `int_snow` | Bit-for-bit with original E3SM code |
-| `NY07` | `fsca_NY07_update(swe, newsnow, snow_depth, frac_sno [, dx])` | column-mean depth | none | `dx` present selects AR25 (Abolafia-Rosenzweig et al. 2025); not wired up |
-| `CZ26` | `fsca_CZ26_update(swe, newsnow, sigma_elev, frac_sno, swe_max_eff)` | `sigma_elev`; `n_melt = 200/max(1, sigma)` inside | `swe_max_eff` | `swe_max_eff` reset Aug 1 / Feb 1 in CanopyHydrology |
+| `NY07` | `fsca_NY07_update(swe, newsnow, snow_depth, frac_sno [, dx])` | `snow_depth` as stored | none | `dx` present selects AR25 (Abolafia-Rosenzweig et al. 2025); not wired up |
+| `CZ26` | `fsca_CZ26_update(swe, newsnow, sigma_elev, frac_sno, swe_max_eff)` | `sigma_elev`; `n_melt = 200/max(10, sigma)` inside | `swe_max_eff` | `swe_max_eff` reset Aug 1 / Feb 1 in CanopyHydrology |
 | `Helbig21` | `fsca_Helbig21_update(...)` | many | `col_ws%helbig_*` | Preserved, **disabled** (stops the model) |
 
 `sigma_elev` is the gridcell field `fsca_stdev_elev`, read from the surface file variable
@@ -110,14 +111,14 @@ Intended changes, so `SL12` is **not** expected to match `SL12_legacy`:
 1. No fSCA drop on the first melt after snowfall (`swe_max_eff` is separate from
    `int_snow`, which CanopyHydrology also adds snowfall to). Since `fe85f116b9`.
 2. ~~A step with snowfall only accumulates; no depletion first. Since `2f00a8dd4a`.~~
-   Reverted 2026-11-25 (uncommitted): SL12 depletes first, as legacy does after melt.
+   Reverted 2026-11-25 (`4fe1d5a69d`): SL12 depletes first, as legacy does after melt.
    The difference from legacy is now item 3 (depletion also after sublimation).
 3. Depletion runs on every step without snowfall, not only after melt, so SWE loss by
    sublimation now lowers fSCA. Since `2f00a8dd4a`.
 4. `n_melt` comes from the gridcell `fsca_stdev_elev` instead of the column `topo_std`.
    Since `2f00a8dd4a`.
-5. Column-mean snow depth bookkeeping (above). Uncommitted. This also changes NY07 and
-   CZ26 results compared with `2f00a8dd4a`.
+5. New snow adds `newsnow/bifall` to `snow_depth`, not `newsnow/(bifall*frac_sno)`. Since
+   `c27cf6efbf`.
 
 ## Verification
 
@@ -128,7 +129,7 @@ Intended changes, so `SL12` is **not** expected to match `SL12_legacy`:
 | New SL12 behavior (items 3–4 above) | unit tests `test_SL12_sublimation`, `test_SL12_n_melt_from_sigma` | pass |
 | Deplete then accumulate (SL12, CZ26) | unit tests `test_SL12_deplete_then_accumulate` (matches legacy after melt; no-op when SWE unchanged), `test_CZ26_deplete_then_accumulate` | pass |
 | fSCA in [0,1], depth >= 0 | unit test `test_bounds`, all schemes | pass |
-| Column-mean depth grows by exactly `newsnow/bifall` (SL12, NY07, CZ26; subgrid on and off) | unit test `test_column_mean_depth` | pass (layer rescaling not covered: it isn't in the module) |
+| New-snow depth update | unit test `test_new_snow_depth` (replaces `test_column_mean_depth`) | pass |
 | CanopyHydrology compiles | only on Perlmutter | **pending** |
 | Full-model bit-for-bit | regression runs | **pending** |
 
@@ -145,7 +146,7 @@ With `run_scripts/testing/TG_NLDAS2_5d_2000.sh` and `cprnc` (see
 |---|---|---|---|
 Done for `2f00a8dd4a`: build, and `SL12_legacy` identical to `edcbdcd34c` (`FSCA=0`).
 
-For the column-mean change:
+For `c27cf6efbf`:
 
 | # | Reference | New | Expect |
 |---|---|---|---|
@@ -153,9 +154,8 @@ For the column-mean change:
 | 2 | `2f00a8dd4a` or `edcbdcd34c` (`FSCA=0`), `SL12_legacy` | `FSCA=SL12_legacy` | identical |
 | 3 | `2f00a8dd4a`, `FSCA=SL12` / `NY07` / `CZ26` | same | differ; check plausibility (tier 3) |
 
-For #3, with `hist_dov2xy = .false.` compare per column: `SNOWDP` (= column-mean depth)
-should now track `H2OSNO/bifall`-like accumulation, and implied pack density
-`H2OSNO/(FSNO*SNOW_DEPTH)` should stay in a plausible range (~50–550 kg/m³).
+For #3, with `hist_dov2xy = .false.`, check the implied pack density per column,
+`H2OSNO/(FSNO*SNOW_DEPTH)`. Expect it to be too high where fSCA is low (see Open issues).
 
 A 5-day run only exercises the code paths that occur in those 5 days. For melt and
 season reset, use the water-year run `TG_NLDAS2_WY20XX.sh`.
@@ -206,7 +206,7 @@ now deplete before they accumulate.
 - The depletion call does nothing when SWE hasn't changed since the last accumulation,
   because `swe_max_eff` was set by inverting the depletion curve there. So it doesn't
   need the `snowmelt > 0` condition that legacy uses.
-- NY07, AR25 and GFDL depend only on the current state (column-mean depth with new snow,
+- NY07, AR25 and GFDL depend only on the current state (`snow_depth` with new snow,
   bulk density), so melt is already included; no change.
 - Possible alternative: deplete at the end of the step (after `CombineSnowLayers`)
   with SWE(t_k). Accumulate-then-deplete within one step: no lag, and `FSNO` matches
@@ -225,7 +225,99 @@ CZ26 has the same problem, and it is worse: S(dSWE) and α were fitted together 
 SWE increments, but are applied to each 30-min `newsnow`, so both the footprint and the
 overlap act on much smaller increments than they were fitted to.
 
+## Snow depth rescaling: why, and why not `snow_depth` (2026-12-01)
+
+> **Describes the column-mean design, removed in `c27cf6efbf` (2026-12-03).** "New path" and
+> "current code" below mean that design. Kept as background in case it is revisited.
+
+Why the new path rescales `dz` when fSCA changes (`CanopyHydrologyMod.F90`, the
+`snow_area_new /= snow_area_old` block, ~lines 613–637), when legacy doesn't.
+
+**Storage.** With `subgridflag = 1`, mass (`h2osno`, `h2osoi_ice`, `h2osoi_liq`) is per
+column area, but `snow_depth` and layer `dz` are depth over the snow-covered area. So
+snow volume per column area = `frac_sno · dz`, and snow density = `mass / (frac_sno · dz)`.
+ELM uses that density in `CombineSnowLayers` (`SnowHydrologyMod.F90:1050`), the
+compaction floor (`:747`), thermal conductivity and heat capacity, and SNICAR layer
+thicknesses (`:1255`). If `frac_sno` changes while `dz` and mass don't, snow volume and
+density change. Some rule has to say what happens to the existing pack's depth.
+
+**Two rules.**
+- Legacy (`UpdateSnowDepthNewSnow`): existing snow keeps its covered-area depth; new
+  snow is spread over the new fSCA.
+- New path: existing snow keeps its column-mean depth (volume), so its density is
+  unchanged. Keeping `f · dz` constant needs `dz · f_old/f_new`, plus `z`, `zi`
+  recomputed so the layers still sum to `snow_depth`.
+
+**Example, snowfall raises fSCA.** fSCA 0.5, covered-area depth 1 m (column mean 0.5 m),
+SWE 150 mm (300 kg/m³); 5 mm new snow at `bifall` = 100 kg/m³ (0.05 m column mean);
+fSCA goes to 0.8.
+
+| | Covered-area depth | Column-mean depth | Density (kg/m³) |
+|---|---|---|---|
+| Before | 1.00 m | 0.50 m | 300 |
+| Legacy | 1.06 m | 0.85 m | 182 |
+| New (rescaled) | 0.69 m | 0.55 m | 282 |
+
+Legacy adds 0.35 m of column-mean depth, of which only 0.05 m is new snow: old snow is
+spread over a larger area without thinning, creating volume with no mass.
+
+**Why legacy got away with it.**
+- SL12 legacy fSCA depends only on SWE, so the extra depth doesn't feed back into fSCA.
+  It still lowers the density and changes thermal properties.
+- NY07, AR25 and GFDL depend on column-mean depth. Without rescaling, higher fSCA
+  raises the column-mean depth, which raises fSCA again: a feedback from bookkeeping,
+  not from snow.
+- When fSCA drops during melt, the rescaling deepens the remaining covered area, which
+  is the right direction (thin snow melts out first). Legacy keeps `dz` and handles this
+  only in the `SnowCompaction` melt term (see Open issues).
+
+Neither rule is fully realistic: after snowfall on a patchy pack, old patches have old
+plus new snow and newly covered ground has only new snow. One snow tile can't represent
+that, so the model must average. Conserving volume and mass (so density) is the
+averaging that doesn't create or destroy snow volume.
+
+**Would passing `snow_depth` (covered-area depth) instead of `snow_depth_mean` fix it?**
+No. There are two separate decisions:
+1. Which depth the scheme takes as input (only NY07, AR25, GFDL use depth).
+2. What happens to `dz` when fSCA changes (all schemes, because of the density).
+
+`snow_depth` only changes decision 1, and makes it wrong:
+- It is the column mean divided by fSCA, so it is too large by 1/fSCA, worst at low
+  cover. NY07, AR25 and GFDL were fitted to grid-cell mean depth.
+- NY07's bulk density `(swe + newsnow)/snow_depth` would mix column mass with
+  covered-area depth, so it is too low, and a lower density raises fSCA further.
+
+Example, NY07 as coded (2.5·z0 = 0.025 m, m = 1, ρ_new = 100):
+fSCA = tanh(HS / (0.025 · ρ/100)), SWE 15 mm, column-mean depth 0.05 m (300 kg/m³).
+
+| Depth given to NY07 | Depth (m) | ρ_bulk used (kg/m³) | fSCA |
+|---|---|---|---|
+| column mean (current code) | 0.050 | 300 | 0.58 |
+| covered-area depth at fSCA 0.58 | 0.086 | 175 | 0.96 |
+
+GFDL, HS/(HS + 0.1), gives 0.33 from the column mean versus 0.60 from the covered-area
+depth.
+
+With `snow_depth` as input and no rescaling, the covered-area depth doesn't change when
+fSCA changes, so the feedback stops. But NY07 then sits at the wrong value (0.96), the
+column-mean depth goes from 0.05 to 0.082 m with no added mass, and density falls from
+300 to about 180 kg/m³, which affects heat conduction, compaction and SNICAR.
+
+The only setup where the two depths are equal is `subgridflag = 0`, which isn't a way out
+(see Open issues: it also sets `frac_sno_eff = 1` and needs the deprecated
+`h2osfcflag = 0`).
+
+So the column-mean design is the consistent one: give the scheme the column-mean depth it was
+fitted to, and rescale `dz` so the pack's volume and density don't change with fSCA.
+
 ## Open issues
+
+- **New-snow depth isn't divided by `frac_sno`** (new path, since `c27cf6efbf`). The rest
+  of ELM treats `dz` as depth over the snow-covered area, so with subgrid snow it sees new
+  snow with density `bifall/frac_sno` (100 kg/m³ at fSCA 0.3 looks like 333). This affects
+  compaction and thermal conductivity, and delays the first snow layer
+  (`frac_sno*snow_depth >= 1 cm`). Dividing by the updated `frac_sno`, as legacy does,
+  would remove it.
 
 - **Accumulation curves depend on the model timestep** (SL12, CZ26). See
   [fSCA timing](#fsca-timing-within-the-elm-time-step-2026-11-25). Options: refit S and α
@@ -236,22 +328,25 @@ overlap act on much smaller increments than they were fitted to.
 - **Compaction uses legacy state.** `SnowHydrologyMod.F90` (`SnowCompaction`, melt
   compaction with `subgridflag == 1`) recomputes a melt fSCA from `int_snow` and
   `col_pp%n_melt`. For `SL12` and `CZ26` this doesn't match their own `swe_max_eff` and
-  `n_melt`. To be handled outside this module.
-- **Different `n_melt` floors.** SL12 uses `max(10, sigma)`, CZ26 `max(1, sigma)`. For
-  sigma < 10 m CZ26's exponent goes up to 200 (very steep depletion). Decide whether this
-  is intended.
-- **NY07 depth meaning: resolved by the column-mean change** (uncommitted). NY07 now gets
-  column-mean depth and the stored depth is over the snow-covered area, like the rest of
-  ELM. (Background: [elm_code_architecture.md, section 6](elm_code_architecture.md#concern-fsca-parameterizations-use-column-mean-depth).)
-  NY07 still differs from `master`'s `oldfflag = 1` NY07.
+  `n_melt`. The term `- max(0, (fsno_melt - frac_sno)/frac_sno)`
+  (`SnowHydrologyMod.F90:717`) thickens the layer when the recomputed fSCA is larger than
+  `frac_sno`. The new schemes don't reset `int_snow` to match their fSCA, so in early melt
+  `fsno_melt` is near 1; with `frac_sno` = 0.5, `dz` would roughly double on each melting
+  step where the layer loses mass. From reading the code, not seen in a run.
+  **Decision (2026-12-08): leave it for now**, to limit the number of modules changed.
+  Watch for `SNOW_DEPTH` jumping up during melt with no snowfall, and
+  `H2OSNO/(FSNO_EFF*SNOW_DEPTH)` falling toward 50 kg/m³.
+- **NY07, AR25 and GFDL depth meaning** (open again since `c27cf6efbf`). They were fitted
+  to column-mean depth but get `snow_depth` as stored. (Background:
+  [elm_code_architecture.md, section 6](elm_code_architecture.md#concern-fsca-parameterizations-use-column-mean-depth).)
+  NY07 also differs from `master`'s `oldfflag = 1` NY07.
 - **`FracH2OSfc` can lower `frac_sno` after the depth update** (end of CanopyHydrology,
   surface water cap) without rescaling depth, so the column-mean depth drops a little.
   Same function file; could rescale there too.
 - **Glacier and wetland columns:** `subgrid_snow` is true for them (only urban is
   excluded), but `frac_sno_eff = 1` there. Pre-existing ELM inconsistency, unchanged.
 - **CZ26 can set fSCA to 0 while snow remains** (e.g. after the Aug 1 / Feb 1 reset of
-  `swe_max_eff` on a perennial pack). The depth update then keeps the pack geometry as it
-  is (before, the stored depth was set to 0 and the top layer `dz` could go negative). The
+  `swe_max_eff` on a perennial pack). The depth update does not depend on fSCA, so the pack keeps its depth. The
   energy balance sees no snow cover while snow exists; decide what CZ26 should do.
 - **`subgridflag = 0` is not a way to get uniform depth.** It also sets `frac_sno_eff = 1`
   (energy balance as fully snow covered), and needs `h2osfcflag = 0` (deprecated;
@@ -267,13 +362,21 @@ overlap act on much smaller increments than they were fitted to.
 
 ## Log
 
-- **2026-11-25** (uncommitted) SL12 and CZ26 deplete to the current SWE before
+- **2026-12-08** Updated this note and the diagrams for `c27cf6efbf`. Unit tests rerun:
+  22/22 pass.
+- **2026-12-03** Replaced the column-mean design with a simpler one (`322398bbac`,
+  `60166d7054`, `c27cf6efbf`), to get to an algorithm where every part is understood
+  before changing it further.
+- **2026-12-01** Added the snow depth rescaling section (why the new path rescales `dz`,
+  why `snow_depth` instead of the column mean doesn't help) and the `SnowCompaction`
+  `max(0, ·)` question. Added [fsca_algorithm_diagram.md](fsca_algorithm_diagram.md).
+- **2026-11-25** (`4fe1d5a69d`) SL12 and CZ26 deplete to the current SWE before
   accumulating on snowfall steps (`UpdateSnowCoverFraction`). Replaced
   `test_SL12_one_curve_per_step` with `test_SL12_deplete_then_accumulate` and
   `test_CZ26_deplete_then_accumulate`; `test_SL12_n_melt_from_sigma` reference updated
   to two calls. Unit tests 22/22. Added the fSCA timing section and the timestep
   dependence issue. Not yet built on Perlmutter.
-- **2026-11-06** (uncommitted) Column-mean snow depth bookkeeping for all non-legacy
+- **2026-11-06** (`7141602472`) Column-mean snow depth bookkeeping for all non-legacy
   schemes. Layer `dz`, `z`, `zi` rescaled when fSCA changes. Unit tests 16/16.
 - **2026-11-06** Regression on Perlmutter: `2f00a8dd4a` `SL12_legacy` identical to
   `edcbdcd34c`.
