@@ -1,9 +1,10 @@
 # fSCA algorithm: flow diagrams
 
 Diagrams of how snow cover fraction (fSCA, `frac_sno`) is computed in ELM. Code is on
-the local E3SM branch `fsca` (`../E3SM`), at `c27cf6efbf` (2026-12-03: two-step fSCA
-update in `CanopyHydrology`, `snow_depth(c)` used directly, no layer rescaling). Paths
-are relative to `components/elm/src/`. Line numbers are from that version and will drift.
+the local E3SM branch `fsca` (`../E3SM`), at `e69103dae1` (2026-12-11: two-step fSCA
+update in `CanopyHydrology` on a column-mean snow depth, layers rescaled when fSCA
+changes, soil and crop columns only). Paths are relative to `components/elm/src/`. Line
+numbers are from that version and will drift.
 
 Related notes: [fsca_development_status.md](fsca_development_status.md) (status, design
 decisions, the fSCA timing discussion), [elm_code_architecture.md](elm_code_architecture.md).
@@ -39,8 +40,8 @@ Consequences (see [fsca_development_status.md, fSCA timing](fsca_development_sta
 
 ## 2. Snow section of `CanopyHydrology`, per column
 
-`biogeophys/CanopyHydrologyMod.F90`, loop over `filter_nolakec`, lines 506–724, then
-`FracH2OSfc` (line 727). `newsnow = qflx_snow_grnd_col * dtime` is this step's snowfall
+`biogeophys/CanopyHydrologyMod.F90`, loop over `filter_nolakec`, lines 509–842, then
+`FracH2OSfc` (line 845). `newsnow = qflx_snow_grnd_col * dtime` is this step's snowfall
 reaching the ground. `snowmelt` is the previous step's melt.
 
 ```mermaid
@@ -57,7 +58,7 @@ flowchart TD
     Q3{"snow_fsca_param =<br/>SL12_legacy?"}
 
     Q3 -- yes --> L1
-    subgraph LEG["Legacy path (bit-for-bit original E3SM), lines 563–602"]
+    subgraph LEG["Legacy path (bit-for-bit original E3SM), lines 567–606"]
         L1{"h2osno ≤ 0 and newsnow ≤ 0?"}
         L1 -- yes --> L0["frac_sno = 0"]
         L1 -- no --> L2{"h2osno > 0 and snowmelt > 0?"}
@@ -69,13 +70,17 @@ flowchart TD
         L6["after fSCA: snow_depth += newsnow / (bifall · frac_sno)<br/>new snow piled on snow-covered area<br/>(no / frac_sno if not subgrid snow)"]
     end
 
-    Q3 -- no --> N1
-    subgraph NEW["New path (all other schemes), lines 603–644"]
-        N1["<b>1. Depletion: UpdateSnowCoverFraction(newsnow = 0)</b><br/>snow_depth before new snow<br/>(diagram 3)"] --> N2
-        N2["add new snow to depth:<br/>snow_depth += newsnow / bifall<br/>(= newsnow / bifall if h2osno ≤ 0)<br/>not divided by frac_sno, layers not rescaled"] --> N3
+    Q3 -- no --> N0
+    subgraph NEW["New path (all other schemes), lines 607–759"]
+        N0["<b>Step 1: to column mean</b><br/>f_old = frac_sno if subgrid_snow_eff and frac_sno > 0, else 1<br/>mean = snow_depth · f_old (0 if h2osno ≤ 0)"] --> N1
+        N1["<b>Step 2: depletion</b><br/>UpdateSnowCoverFraction(newsnow = 0, mean)<br/>(diagram 3)"] --> N3
         N3{"newsnow > 0?"}
-        N3 -- yes --> N4["<b>2. Accumulation: UpdateSnowCoverFraction(newsnow)</b><br/>same h2osno, snow_depth incl. new snow<br/>(diagram 3)"] --> N6
-        N3 -- no --> N6
+        N3 -- yes --> N4["<b>Step 3: accumulation</b><br/>mean += newsnow / bifall (uniform over the column)<br/>UpdateSnowCoverFraction(newsnow, mean)<br/>(diagram 3)"] --> N5
+        N3 -- no --> N5
+        N5["<b>Step 4: back to covered-area depth</b><br/>f_new = frac_sno if subgrid_snow_eff and frac_sno > 0, else 1<br/>snow_depth = mean / f_new"] --> N7
+        N7{"f_new ≠ f_old?"}
+        N7 -- yes --> N8["<b>Step 5: rescale layers</b><br/>dz ·= f_old / f_new, z and zi recomputed bottom up<br/>temp_snow_depth ·= f_old / f_new"] --> N6
+        N7 -- no --> N6
         N6(["end new path"])
     end
 
@@ -95,26 +100,40 @@ flowchart TD
     END1["after the column loop:<br/>FracH2OSfc: if frac_sno > 1 − frac_h2osfc,<br/>frac_sno = 1 − frac_h2osfc (depth not rescaled)"]
 
     classDef key fill:#ffe9b3,stroke:#b07d00,color:#000
-    class N1,N4 key
+    class N1,N4,N8 key
 ```
 
 How the new path treats snow depth:
-- Every scheme sees `snow_depth(c)` as ELM stores it, with no conversion to column mean.
-- New snow adds `newsnow / bifall` to `snow_depth` and to the top layer `dz`, whatever
-  fSCA is. Legacy adds `newsnow / (bifall · frac_sno)`.
-- When fSCA changes, the existing layers keep their `dz`, as in legacy.
-- The rest of ELM still treats `dz` and `snow_depth` as depth over the snow-covered area
-  (for example `bi = h2osoi_ice / (frac_sno · dz)` in `SnowCompaction`, and the
-  `frac_sno · snow_depth ≥ 1 cm` test above). So with subgrid snow and fSCA < 1, those
-  routines see new snow with density `bifall / frac_sno`, and the first snow layer forms
-  later than in legacy for the same fSCA.
+- ELM stores `snow_depth` and layer `dz` as depth over the snow-covered area; mass is per
+  column area. The schemes see the column-mean depth, snow volume / column area
+  (`mean` above), which is what NY07, AR25 and GFDL were fitted to.
+- New snow adds `newsnow / bifall` to the column mean, whatever fSCA does. Stored, that is
+  `newsnow / (bifall · f_new)`, the same as legacy's new snow.
+- When fSCA changes, each existing layer keeps its volume per column area, `f · dz`, so
+  its density doesn't change. Legacy keeps `dz` instead, so the pack gains volume when
+  fSCA grows and loses it when fSCA shrinks.
+- `f_old` is taken before depletion: it is the area the layers refer to at the start of
+  the step, so step 5 includes the fSCA change from both depletion and accumulation.
+- `temp_snow_depth` is rescaled with the layers, so `dz_snowf` (below) is only the new
+  snow, and the top layer gets `newsnow / (bifall · f_new)`.
+- **Area rule (steps 1 and 4):**
+  - Area 1 when fSCA = 0. This avoids 0/0 on snow-free steps. If a scheme sets fSCA to 0
+    while snow remains (CZ26 can), the depth is stored as a column mean and read back
+    the same way.
+  - Area 1 on columns other than soil/crop with `subgridflag = 1`. `subgrid_snow_eff` is
+    the rule that sets `frac_sno_eff` (box after the merge). On glacier and wetland,
+    `frac_sno_eff = 1`, so their depth stays a column mean and isn't rescaled. Legacy
+    uses `subgrid_snow` (not urban), unchanged.
+- On glacier and wetland, the `frac_sno · snow_depth ≥ 1 cm` layer test now multiplies
+  a column-mean depth by `frac_sno`. So the first layer forms later than in legacy (open
+  issue, left for now).
 
 ## 3. `UpdateSnowCoverFraction` dispatch
 
 `biogeophys/SnowCoverFractionMod.F90`, line 138. Called once per step with
 `newsnow = 0` (depletion), then again with the actual `newsnow` if there is snowfall
 (accumulation). Inputs: `swe` = `h2osno` before new snow (same in both calls), `newsnow`,
-`snow_depth` = `snow_depth(c)` (including new snow in the accumulation call only),
+`snow_depth` = column-mean depth (including new snow in the accumulation call only),
 `sigma_elev` = gridcell `fsca_stdev_elev`, `dx = sqrt(grid area)`. State: `frac_sno`,
 `swe_max_eff`.
 
@@ -155,7 +174,9 @@ make the depletion call first. On bare ground (`swe` = 0) the depletion call jus
 
 ## Not shown
 
-- Lake columns (`LakeHydrology`) and urban columns (`subgrid_snow` is false for urban).
+- Lake columns (`LakeHydrology`). Urban columns: in the new path they keep a column-mean
+  depth (`subgrid_snow_eff` false), and `frac_sno` is overwritten later from depth
+  (`main/elm_driver.F90`).
 - `SnowCompaction` (`SnowHydrologyMod.F90`) recomputes a melt fSCA from `int_snow` and
   `col_pp%n_melt` for compaction, separate from the scheme's state (open issue in the
   status note).
